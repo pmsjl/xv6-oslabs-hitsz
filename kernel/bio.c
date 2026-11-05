@@ -23,12 +23,12 @@
 #include "fs.h"
 #include "buf.h"
 
-#define NBUCKET 13
+#define NBUCKET 13 // 按设备号和块号将缓存分配到不同桶。
 
 struct {
-  struct spinlock eviction;
+  struct spinlock eviction; // 协调缓存未命中时的替换过程。
   struct buf buf[NBUF];
-  uint next_victim;
+  uint next_victim; // 下一次替换时开始检查的缓存下标。
   struct {
     struct spinlock lock;
     struct buf *head;
@@ -49,6 +49,7 @@ binit(void)
   initlock(&bcache.eviction, "bcache.eviction");
   for(int index = 0; index < NBUCKET; index++)
     initlock(&bcache.bucket[index].lock, "bcache.bucket");
+  // 将全部缓存初始化并加入对应桶。
   for(b = bcache.buf; b < bcache.buf+NBUF; b++){
     b->dev = ~0U;
     b->blockno = b - bcache.buf;
@@ -67,6 +68,7 @@ bget(uint dev, uint blockno)
 {
   struct buf *b;
 
+  // 命中时只需要锁住目标桶并增加引用计数。
   uint target = bucket_index(dev, blockno);
   acquire(&bcache.bucket[target].lock);
 
@@ -81,6 +83,7 @@ bget(uint dev, uint blockno)
   }
   release(&bcache.bucket[target].lock);
 
+  // 获取替换锁后重新查找，防止并发创建同一磁盘块的缓存。
   acquire(&bcache.eviction);
   acquire(&bcache.bucket[target].lock);
   for(b = bcache.bucket[target].head; b; b = b->next) {
@@ -100,12 +103,15 @@ bget(uint dev, uint blockno)
     uint candidate = (bcache.next_victim + offset) % NBUF;
     b = &bcache.buf[candidate];
     uint donor = bucket_index(b->dev, b->blockno);
+    // 按桶编号顺序加锁；来源桶与目标桶相同时只加锁一次。
     uint first = donor < target ? donor : target;
     uint second = donor < target ? target : donor;
     acquire(&bcache.bucket[first].lock);
     if(first != second) acquire(&bcache.bucket[second].lock);
     struct buf **link = &bcache.bucket[donor].head;
+    // 仅替换没有引用的缓存。
     if(b->refcnt == 0) {
+      // 从来源桶移除，再以新的设备号和块号加入目标桶。
       while(*link != b) link = &(*link)->next;
       *link = b->next;
       bcache.next_victim = (candidate + 1) % NBUF;
@@ -159,6 +165,7 @@ brelse(struct buf *b)
 
   releasesleep(&b->lock);
 
+  // 引用计数由所属桶的锁保护。
   uint index = bucket_index(b->dev, b->blockno);
   acquire(&bcache.bucket[index].lock);
   b->refcnt--;
